@@ -396,7 +396,7 @@ class ISTFT(nn.Module):
             output_size=(1, output_size),
             kernel_size=(1, self.win_length),
             stride=(1, self.hop_length),
-        ).squeeze()[pad:-pad]
+        )[:, 0, 0, pad:-pad]
 
         # Normalize
         assert (window_envelope > 1e-11).all()

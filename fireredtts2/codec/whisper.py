@@ -64,7 +64,7 @@ class WhisperSdpaAttention(nn.Module):
         # NOTE sdpa needs a 4-dim attention_mask: (b, nh, tq, tv)
         if attention_mask is not None and len(attention_mask.shape) == 3:
             attention_mask = attention_mask.unsqueeze(1)
-
+            
         attn_output = F.scaled_dot_product_attention(
             query_states,
             key_states,
@@ -72,6 +72,20 @@ class WhisperSdpaAttention(nn.Module):
             attn_mask=attention_mask,
             dropout_p=self.dropout if self.training else 0.0,
         )  # (bsz, nh, l, d)
+
+        # Compute attention scores
+        # attn_weights = torch.matmul(query_states, key_states.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        
+        # # Apply attention mask if provided
+        # if attention_mask is not None:
+        #     attn_weights = attn_weights + attention_mask
+        
+        # # Softmax and dropout
+        # attn_weights = F.softmax(attn_weights, dim=-1)
+        # # attn_weights = F.dropout(attn_weights, p=self.dropout if self.training else 0.0, training=self.training)
+        
+        # # Compute attention output
+        # attn_output = torch.matmul(attn_weights, value_states)
         attn_output = attn_output.transpose(1, 2)
         attn_output = attn_output.reshape(bsz, tgt_len, self.embed_dim)
 

@@ -9,6 +9,156 @@ from torch.optim.lr_scheduler import LambdaLR
 from transformers import AutoTokenizer
 from fireredtts2.llm.llm import Model, ModelArgs
 
+from transformers import Qwen2Config, Qwen2Model
+from torchtune.models.qwen2._convert_weights import qwen2_tune_to_hf
+
+def get_config_from_model(model) -> dict:
+    """
+    Automatically extract configuration parameters from torchtune model
+    
+    Args:
+        model: Model instance containing torchtune model
+
+    Returns:
+        Dictionary containing model configuration
+    """
+    config = {}
+    # Get vocabulary size
+    if hasattr(model, 'tok_embeddings'):
+        if hasattr(model.tok_embeddings, 'num_embeddings'):
+            config["vocab_size"] = model.tok_embeddings.num_embeddings
+        elif hasattr(model.tok_embeddings, 'weight'):
+            config["vocab_size"] = model.tok_embeddings.weight.shape[0]
+    # Method 1: Extract information from the first layer of model.layers
+    if hasattr(model, 'layers') and len(model.layers) > 0:
+        first_layer = model.layers[0]
+        
+        # Get attention configuration
+        if hasattr(first_layer, 'attn'):
+            attn = first_layer.attn
+            
+            # Number of attention heads
+            config["num_heads"] = getattr(attn, 'num_heads', 32)
+            config["num_kv_heads"] = getattr(attn, 'num_kv_heads', 32)
+            
+            # Hidden dimension
+            if hasattr(attn, 'embed_dim'):
+                config["dim"] = attn.embed_dim
+            elif hasattr(attn, 'q_proj'):
+                # Infer from projection layer
+                config["dim"] = attn.q_proj.in_features
+            
+            # Head dimension
+            if hasattr(attn, 'head_dim'):
+                config["head_dim"] = attn.head_dim
+            else:
+                config["head_dim"] = None  # Will be automatically calculated as dim // num_heads
+        
+        # Get MLP intermediate size
+        if hasattr(first_layer, 'mlp'):
+            mlp = first_layer.mlp
+            if hasattr(mlp, 'w1'):
+                config["intermediate_size"] = mlp.w1.out_features
+            elif hasattr(mlp, 'gate_proj'):
+                config["intermediate_size"] = mlp.gate_proj.out_features
+    
+    # Get number of layers
+    if hasattr(model, 'layers'):
+        config["num_layers"] = len(model.layers)
+
+    # Get maximum sequence length
+    if hasattr(model, 'max_seq_len'):
+        config["max_seq_len"] = model.max_seq_len
+    
+    # tie_word_embeddings is usually False (unless explicitly set)
+    config["tie_word_embeddings"] = True
+    
+    return config
+
+def convert_to_hf(model):
+    """
+    Convert torchtune format model to HuggingFace format
+
+    Args:
+        model: Model instance containing torchtune model
+    
+    Returns:
+        Updated model with model replaced to HF format
+    """
+    
+    # 1. Get model's state_dict
+    
+    config = get_config_from_model(model)
+    
+    print("🔍 Detected Configuration:")
+    for key, value in config.items():
+        print(f"  {key}: {value}")
+    
+    state_dict = model.state_dict()
+    
+    # 2. Get model configuration information
+    # These parameters need to be adjusted according to your actual model configuration
+    hf_state_dict = qwen2_tune_to_hf(
+        state_dict=state_dict,
+        num_heads=config.get("num_heads", 32),
+        num_kv_heads=config.get("num_kv_heads", 32),
+        dim=config.get("dim", 2048),
+        head_dim=config.get("head_dim", None),
+        tie_word_embeddings=config.get("tie_word_embeddings", False),
+    )
+    
+    # 4. Create HuggingFace configuration
+    hf_config = Qwen2Config(
+        vocab_size=config.get("vocab_size", 30522),
+        hidden_size=config.get("dim", 2048),
+        intermediate_size=config.get("intermediate_size", 11008),
+        num_hidden_layers=config.get("num_layers", 24),
+        num_attention_heads=config.get("num_heads", 32),
+        num_key_value_heads=config.get("num_kv_heads", 32),
+        max_position_embeddings=config.get("max_seq_len", 32768),
+        rope_theta=1000000.0,
+        tie_word_embeddings=config.get("tie_word_embeddings", False),
+    )
+    
+    # 5. Create HuggingFace model
+    hf_model = Qwen2Model(hf_config)
+    
+    sample_key = list(hf_state_dict.keys())[0]
+    has_model_prefix = sample_key.startswith("model.")
+    
+    if has_model_prefix:
+        # If there is "model." prefix, need to remove it
+        print("\n🔧 Removing 'model.' prefix...")
+        cleaned_state_dict = {
+            key.replace("model.", "", 1): value 
+            for key, value in hf_state_dict.items()
+        }
+    else:
+        cleaned_state_dict = hf_state_dict
+    
+    print(f"\n🔑 Cleaned key examples:")
+    for i, key in enumerate(list(cleaned_state_dict.keys())[:5]):
+        print(f"  {key}")
+    
+    # 6. Load converted weights
+    missing_keys, unexpected_keys = hf_model.load_state_dict(
+        cleaned_state_dict, strict=False
+    )
+    
+    if missing_keys:
+        print(f"\n⚠️  Missing keys: {missing_keys}")
+    if unexpected_keys:
+        print(f"⚠️  Unexpected keys: {unexpected_keys}")
+    
+    # 7. Replace original model
+    
+    print("\n✅ Conversion completed!")
+    
+    # Release old model memory
+    del model
+    
+    return hf_model
+
 
 @dataclass
 class Segment:
@@ -291,6 +441,10 @@ def load_llm_model(
         model = init_weights(model)
 
     model = model.to(device=device)
+
+
+    model.backbone = convert_to_hf(model.backbone)
+    model.decoder = convert_to_hf(model.decoder)
     return model
 
 
