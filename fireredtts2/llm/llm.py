@@ -4,6 +4,10 @@ import torch.nn.functional as F
 from dataclasses import dataclass
 from huggingface_hub import PyTorchModelHubMixin
 from fireredtts2.llm.modules import FLAVORS
+from transformers import AutoModel
+import torch
+from transformers import Qwen2Config, Qwen2Model
+from torchtune.models.qwen2._convert_weights import qwen2_tune_to_hf
 
 
 def _prepare_transformer(model):
@@ -119,17 +123,17 @@ class Model(nn.Module, PyTorchModelHubMixin):
         dtype = next(self.parameters()).dtype
         device = next(self.parameters()).device
 
-        with device:
-            self.backbone.setup_caches(max_batch_size, dtype)
-            self.decoder.setup_caches(
-                max_batch_size,
-                dtype,
-                decoder_max_seq_len=self.config.audio_num_codebooks,
-            )
+        # with device:
+        #     self.backbone.setup_caches(max_batch_size, dtype)
+        #     self.decoder.setup_caches(
+        #         max_batch_size,
+        #         dtype,
+        #         decoder_max_seq_len=self.config.audio_num_codebooks,
+        #     )
 
         self.register_buffer(
             "backbone_causal_mask",
-            _create_causal_mask(self.backbone.max_seq_len, device),
+            _create_causal_mask(self.backbone.config.max_position_embeddings, device),
         )
         self.register_buffer(
             "decoder_causal_mask",
@@ -267,20 +271,41 @@ class Model(nn.Module, PyTorchModelHubMixin):
         dtype = next(self.parameters()).dtype
         b, s, _ = tokens.size()
 
-        assert self.backbone.caches_are_enabled(), "backbone caches are not enabled"
+        # assert self.backbone.caches_are_enabled(), "backbone caches are not enabled"
         curr_backbone_mask = _index_causal_mask(self.backbone_causal_mask, input_pos)
         embeds = self._embed_tokens(tokens)
         masked_embeds = embeds * tokens_mask.unsqueeze(-1)
         h = masked_embeds.sum(dim=2)
-        h = self.backbone(h, input_pos=input_pos, mask=curr_backbone_mask).to(
-            dtype=dtype
+        backbone_attention_mask = torch.ones(
+                tokens.size(0), tokens.size(1),
+                dtype=torch.long,
+                device=tokens.device
+            )  # [batch, curr_seq_len]
+        position_ids = input_pos
+        backbone_past_len = 0
+        if self.decoder.past_key_values is not None:
+            backbone_past_len = self.backbone.past_key_values[0][0].size(2)
+            backbone_attention_mask = torch.cat([
+                torch.ones(tokens.size(0), backbone_past_len, dtype=torch.long, device=tokens.device),
+                backbone_attention_mask
+            ], dim=1)
+            position_ids = position_ids[:, -tokens.shape[1] :]
+        outputs = self.backbone(
+            inputs_embeds=h,
+            attention_mask=backbone_attention_mask,
+            position_ids=position_ids,
+            past_key_values=self.backbone.past_key_values if hasattr(self.backbone, 'past_key_values') else None,
+            use_cache=True
         )
+        h = outputs.last_hidden_state.to(dtype=dtype)
+        self.backbone.past_key_values = outputs.past_key_values
 
         last_h = h[:, -1, :]
         c0_logits = self.codebook0_head(last_h)
-        c0_sample = sample_topk(c0_logits, topk, temperature)
+        c0_sample = sample_topk(c0_logits, 1, temperature)
         c0_embed = self._embed_audio(0, c0_sample)
         curr_h = torch.cat([last_h.unsqueeze(1), c0_embed], dim=1)
+
         curr_sample = c0_sample.clone()
         curr_pos = (
             torch.arange(0, curr_h.size(1), device=curr_h.device)
@@ -289,14 +314,43 @@ class Model(nn.Module, PyTorchModelHubMixin):
         )
 
         # Decoder caches must be reset every frame.
-        self.decoder.reset_caches()
+        # self.decoder.reset_caches()
+        self.decoder.past_key_values = None
         for i in range(1, self.config.audio_num_codebooks):
             curr_decoder_mask = _index_causal_mask(self.decoder_causal_mask, curr_pos)
-            decoder_h = self.decoder(
-                self.projection(curr_h), input_pos=curr_pos, mask=curr_decoder_mask
-            ).to(dtype=dtype)
+
+            # Using Hugging Face Transformer with KV cache
+
+            # past_len = self._get_past_length(self.decoder.past_key_values)
+            decoder_attention_mask = torch.ones(
+                curr_h.size(0), curr_h.size(1),
+                dtype=torch.long,
+                device=curr_h.device
+            )  # [batch, curr_seq_len]
+            position_ids = curr_pos  # [batch, curr_seq_len]
+            decoder_past_len = 0
+            if self.decoder.past_key_values is not None:
+                decoder_past_len = self.decoder.past_key_values[0][0].size(2)
+                decoder_attention_mask = torch.cat([
+                    torch.ones(curr_h.size(0), decoder_past_len, dtype=torch.long, device=curr_h.device),
+                    decoder_attention_mask
+                ], dim=1)
+                position_ids = position_ids[:, -curr_h.shape[1] :]
+
+            inputs_embeds = self.projection(curr_h)
+
+            decoder_outputs = self.decoder(
+                inputs_embeds=inputs_embeds,
+                attention_mask=decoder_attention_mask,
+                position_ids=position_ids,
+                past_key_values=self.decoder.past_key_values if hasattr(self.decoder, 'past_key_values') else None,
+                use_cache=True
+            )
+            decoder_h = decoder_outputs.last_hidden_state.to(dtype=dtype)
+            self.decoder.past_key_values = decoder_outputs.past_key_values
             ci_logits = torch.mm(decoder_h[:, -1, :], self.audio_head[i - 1])
-            ci_sample = sample_topk(ci_logits, 10, 0.75)  # fix to 10 and 0.75
+
+            ci_sample = sample_topk(ci_logits, 1, 0.75)  # fix to 10 and 0.75
             ci_embed = self._embed_audio(i, ci_sample)
             curr_h = ci_embed
             curr_sample = torch.cat([curr_sample, ci_sample], dim=1)
@@ -305,13 +359,14 @@ class Model(nn.Module, PyTorchModelHubMixin):
         return curr_sample
 
     def reset_caches(self):
-        self.backbone.reset_caches()
-        self.decoder.reset_caches()
+        self.backbone.past_key_values = None
+        self.decoder.past_key_values = None
 
     def _embed_audio(self, codebook: int, tokens: torch.Tensor) -> torch.Tensor:
         return self.audio_embeddings(tokens + codebook * self.config.audio_vocab_size)
 
     def _embed_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
+
         text_embeds = self.text_embeddings(tokens[:, :, -1]).unsqueeze(-2)
 
         audio_tokens = tokens[:, :, :-1] + (
